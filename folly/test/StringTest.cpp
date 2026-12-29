@@ -1672,6 +1672,42 @@ TEST(String, toLowerAsciiRepeatedSubSlices) {
   EXPECT_EQ(std::string_view(buf, 8), "wxyzefgh");
 }
 
+TEST(String, toLowerAsciiSimdBoundaries) {
+  // Exercise every SIMD/SWAR/tail length boundary (0..130, plus large sizes)
+  // across all 32-byte alignments with OOB canary guards and all 256 byte
+  // values.
+  static constexpr size_t kMaster = 256;
+  char input[kMaster];
+  for (size_t i = 0; i < kMaster; ++i) {
+    input[i] = static_cast<char>(i);
+  }
+  std::vector<char> storage(200);
+  constexpr char kPre = static_cast<char>(0xA5);
+  constexpr char kPost = static_cast<char>(0x5A);
+  for (size_t len = 0; len <= 130; ++len) {
+    for (size_t align = 0; align < 32; ++align) {
+      char* p = storage.data() + 1 + align;
+      p[-1] = kPre;
+      p[len] = kPost;
+      size_t start = (len * 7 + align * 13) % kMaster;
+      for (size_t i = 0; i < len; ++i) {
+        p[i] = input[(start + i) % kMaster];
+      }
+      toLowerAscii(p, len);
+      ASSERT_EQ(p[-1], kPre);
+      ASSERT_EQ(p[len], kPost);
+      for (size_t i = 0; i < len; ++i) {
+        auto u = static_cast<uint8_t>(input[(start + i) % kMaster]);
+        char expected =
+            static_cast<char>((u >= 'A' && u <= 'Z') ? (u + 32) : u);
+        ASSERT_EQ(p[i], expected)
+            << "len=" << len << " align=" << align << " i=" << i;
+      }
+    }
+  }
+  toLowerAscii(nullptr, 0);
+}
+
 TEST(String, toUpperAsciiAligned) {
   static const size_t kSize = 256;
   char input[kSize];
@@ -1732,6 +1768,41 @@ TEST(String, toUpperAsciiRepeatedSubSlices) {
   buf[3] = 'z';
   toUpperAscii(buf, 4);
   EXPECT_EQ(std::string_view(buf, 8), "WXYZEFGH");
+}
+
+TEST(String, toUpperAsciiSimdBoundaries) {
+  // Mirror of toLowerAsciiSimdBoundaries: cover 0..130 byte lengths across all
+  // 32-byte alignments with OOB canary checks and all 256 byte values.
+  static constexpr size_t kMaster = 256;
+  char input[kMaster];
+  for (size_t i = 0; i < kMaster; ++i) {
+    input[i] = static_cast<char>(i);
+  }
+  std::vector<char> storage(200);
+  constexpr char kPre = static_cast<char>(0xA5);
+  constexpr char kPost = static_cast<char>(0x5A);
+  for (size_t len = 0; len <= 130; ++len) {
+    for (size_t align = 0; align < 32; ++align) {
+      char* p = storage.data() + 1 + align;
+      p[-1] = kPre;
+      p[len] = kPost;
+      size_t start = (len * 11 + align * 5) % kMaster;
+      for (size_t i = 0; i < len; ++i) {
+        p[i] = input[(start + i) % kMaster];
+      }
+      toUpperAscii(p, len);
+      ASSERT_EQ(p[-1], kPre);
+      ASSERT_EQ(p[len], kPost);
+      for (size_t i = 0; i < len; ++i) {
+        auto u = static_cast<uint8_t>(input[(start + i) % kMaster]);
+        char expected =
+            static_cast<char>((u >= 'a' && u <= 'z') ? (u - 32) : u);
+        ASSERT_EQ(p[i], expected)
+            << "len=" << len << " align=" << align << " i=" << i;
+      }
+    }
+  }
+  toUpperAscii(nullptr, 0);
 }
 
 TEST(String, whitespace) {

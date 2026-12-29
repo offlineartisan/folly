@@ -1187,6 +1187,7 @@ folly_add_library(
   DEPS
     ${GLOG_LIBRARIES}
     folly_container_array
+    folly_cpu_id
   EXPORTED_DEPS
     folly_container_reserve
     folly_conv

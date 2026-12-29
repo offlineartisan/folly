@@ -30,6 +30,17 @@
 #include <folly/ScopeGuard.h>
 #include <folly/container/Array.h>
 
+#if FOLLY_SSE_PREREQ(2, 0) || defined(_M_X64)
+#include <immintrin.h>
+#elif FOLLY_NEON
+#include <arm_neon.h>
+#endif
+
+#if FOLLY_X64 && FOLLY_SSE_PREREQ(2, 0) && !FOLLY_AVX2 && !defined(_MSC_VER)
+#include <atomic>
+#include <folly/CpuId.h>
+#endif
+
 namespace folly {
 
 static_assert(IsConvertible<float>::value);
@@ -528,235 +539,355 @@ std::string errnoStr(int err) {
 
 namespace {
 
-void toLowerAscii8(char& c) {
-  // Branchless tolower, based on the input-rotating trick described
-  // at http://www.azillionmonkeys.com/qed/asmexample.html
-  //
-  // This algorithm depends on an observation: each uppercase
-  // ASCII character can be converted to its lowercase equivalent
-  // by adding 0x20.
-
-  // Step 1: Clear the high order bit. We'll deal with it in Step 5.
-  auto rotated = uint8_t(c & 0x7f);
-  // Currently, the value of rotated, as a function of the original c is:
-  //   below 'A':   0- 64
-  //   'A'-'Z':    65- 90
-  //   above 'Z':  91-127
-
-  // Step 2: Add 0x25 (37)
-  rotated += 0x25;
-  // Now the value of rotated, as a function of the original c is:
-  //   below 'A':   37-101
-  //   'A'-'Z':    102-127
-  //   above 'Z':  128-164
-
-  // Step 3: clear the high order bit
-  rotated &= 0x7f;
-  //   below 'A':   37-101
-  //   'A'-'Z':    102-127
-  //   above 'Z':    0- 36
-
-  // Step 4: Add 0x1a (26)
-  rotated += 0x1a;
-  //   below 'A':   63-127
-  //   'A'-'Z':    128-153
-  //   above 'Z':   25- 62
-
-  // At this point, note that only the uppercase letters have been
-  // transformed into values with the high order bit set (128 and above).
-
-  // Step 5: Shift the high order bit 2 spaces to the right: the spot
-  // where the only 1 bit in 0x20 is.  But first, how we ignored the
-  // high order bit of the original c in step 1?  If that bit was set,
-  // we may have just gotten a false match on a value in the range
-  // 128+'A' to 128+'Z'.  To correct this, need to clear the high order
-  // bit of rotated if the high order bit of c is set.  Since we don't
-  // care about the other bits in rotated, the easiest thing to do
-  // is invert all the bits in c and bitwise-and them with rotated.
-  rotated &= ~c;
-  rotated >>= 2;
-
-  // Step 6: Apply a mask to clear everything except the 0x20 bit
-  // in rotated.
-  rotated &= 0x20;
-
-  // At this point, rotated is 0x20 if c is 'A'-'Z' and 0x00 otherwise
-
-  // Step 7: Add rotated to c
-  c += char(rotated);
+template <bool kToLower>
+void toCaseAscii8(char& c) {
+  // Branchless ASCII case toggle over all 256 byte values:
+  // 'A'..'Z' (65..90) for lower, 'a'..'z' (97..122) for upper.
+  // Unsigned wrapping subtraction maps the 26 target letters to [0, 25]
+  // and every other byte (including 0x80..0xFF) to [26, 255].
+  constexpr uint8_t kLo = kToLower ? uint8_t('A') : uint8_t('a');
+  const auto u = static_cast<uint8_t>(c);
+  const auto flip = static_cast<uint8_t>(static_cast<uint8_t>(u - kLo) <= 25u)
+      << 5;
+  c = static_cast<char>(u ^ flip);
 }
 
-void toLowerAscii32(uint32_t& c) {
-  // Besides being branchless, the algorithm in toLowerAscii8() has another
-  // interesting property: None of the addition operations will cause
-  // an overflow in the 8-bit value.  So we can pack four 8-bit values
-  // into a uint32_t and run each operation on all four values in parallel
-  // without having to use any CPU-specific SIMD instructions.
+template <bool kToLower>
+void toCaseAscii32(uint32_t& c) {
+  // SWAR 4-byte branchless ASCII case fold (see Azillion Monkeys input-rotating
+  // trick): rotating by 0x25 (lower) or 0x05 (upper) places only the 26 ASCII
+  // letters in [102, 127], adding 0x1a sets bit 7 exclusively for those bytes,
+  // `& ~c` rejects high-bit inputs (0x80..0xFF), and `>> 2 & 0x20` extracts
+  // the 0x20 case toggle bit with zero cross-lane interference.
+  constexpr uint32_t kRotate =
+      kToLower ? uint32_t(0x25252525UL) : uint32_t(0x05050505UL);
   uint32_t rotated = c & uint32_t(0x7f7f7f7fUL);
-  rotated += uint32_t(0x25252525UL);
-  rotated &= uint32_t(0x7f7f7f7fUL);
-  rotated += uint32_t(0x1a1a1a1aUL);
-
-  // Step 5 involves a shift, so some bits will spill over from each
-  // 8-bit value into the next.  But that's okay, because they're bits
-  // that will be cleared by the mask in step 6 anyway.
-  rotated &= ~c;
-  rotated >>= 2;
-  rotated &= uint32_t(0x20202020UL);
-  c += rotated;
-}
-
-void toLowerAscii64(uint64_t& c) {
-  // 64-bit version of toLower32
-  uint64_t rotated = c & uint64_t(0x7f7f7f7f7f7f7f7fULL);
-  rotated += uint64_t(0x2525252525252525ULL);
-  rotated &= uint64_t(0x7f7f7f7f7f7f7f7fULL);
-  rotated += uint64_t(0x1a1a1a1a1a1a1a1aULL);
-  rotated &= ~c;
-  rotated >>= 2;
-  rotated &= uint64_t(0x2020202020202020ULL);
-  c += rotated;
-}
-
-void toUpperAscii8(char& c) {
-  // Mirror of toLowerAscii8: the input-rotating trick retuned so the high bit
-  // is set only for 'a'-'z', then we subtract (rather than add) 0x20.
-  auto rotated = uint8_t(c & 0x7f);
-  rotated += 0x05;
-  rotated &= 0x7f;
-  rotated += 0x1a;
-  rotated &= ~c;
-  rotated >>= 2;
-  rotated &= 0x20;
-  c -= char(rotated);
-}
-
-void toUpperAscii32(uint32_t& c) {
-  // Packed version of toUpperAscii8; see toLowerAscii32 for the rationale.
-  uint32_t rotated = c & uint32_t(0x7f7f7f7fUL);
-  rotated += uint32_t(0x05050505UL);
+  rotated += kRotate;
   rotated &= uint32_t(0x7f7f7f7fUL);
   rotated += uint32_t(0x1a1a1a1aUL);
   rotated &= ~c;
   rotated >>= 2;
   rotated &= uint32_t(0x20202020UL);
-  c -= rotated;
+  c ^= rotated;
 }
 
-void toUpperAscii64(uint64_t& c) {
-  // 64-bit version of toUpper32
+template <bool kToLower>
+void toCaseAscii64(uint64_t& c) {
+  // 8-byte SWAR version of toCaseAscii32.
+  constexpr uint64_t kRotate = kToLower
+      ? uint64_t(0x2525252525252525ULL)
+      : uint64_t(0x0505050505050505ULL);
   uint64_t rotated = c & uint64_t(0x7f7f7f7f7f7f7f7fULL);
-  rotated += uint64_t(0x0505050505050505ULL);
+  rotated += kRotate;
   rotated &= uint64_t(0x7f7f7f7f7f7f7f7fULL);
   rotated += uint64_t(0x1a1a1a1a1a1a1a1aULL);
   rotated &= ~c;
   rotated >>= 2;
   rotated &= uint64_t(0x2020202020202020ULL);
-  c -= rotated;
+  c ^= rotated;
 }
 
 template <typename Word, typename Fn>
-void transformWord(char* p, Fn fn) {
+FOLLY_ALWAYS_INLINE void transformWord(char* p, Fn fn) {
   Word w;
   memcpy(&w, p, sizeof(w));
   fn(w);
   memcpy(p, &w, sizeof(w));
 }
 
-} // namespace
+#if FOLLY_AVX2 || (FOLLY_X64 && FOLLY_SSE_PREREQ(2, 0) && !defined(_MSC_VER))
 
-void toLowerAscii(char* str, size_t length) {
-  static const size_t kAlignMask64 = 7;
-  static const size_t kAlignMask32 = 3;
+// Signed-bias int8 range check for x86 SSE2/AVX2 (`paddb` + `pcmpgtb`):
+// Adding `kBias = int8_t(128 - kLo)` (63 for 'A'=65, 31 for 'a'=97) wraps
+// the 26 ASCII letters into [128, 153] == int8 [-128, -103], which are the
+// ONLY byte values strictly less than `kLimit = -102` (-128 + 26). All other
+// 230 byte values (including 0x80..0xFF) land in [-102, 127]. Because bit 5
+// (0x20) is 0 for 'A'..'Z' and 1 for 'a'..'z', XOR with `mask & 0x20` toggles
+// case exactly. Overlapping tail loads are always issued before any store to
+// the overlapped bytes, avoiding store-to-load forwarding stalls.
+#if !FOLLY_AVX2
+FOLLY_ALWAYS_INLINE FOLLY_TARGET_ATTRIBUTE("avx2")
+#else
+FOLLY_ALWAYS_INLINE
+#endif
+    __m256i transformVec256(
+        __m256i v, __m256i kBias, __m256i kLimit, __m256i kCaseBit) {
+  __m256i shifted = _mm256_add_epi8(v, kBias);
+  __m256i mask = _mm256_cmpgt_epi8(kLimit, shifted);
+  return _mm256_xor_si256(v, _mm256_and_si256(mask, kCaseBit));
+}
 
-  // Convert a character at a time until we reach an address that
-  // is at least 32-bit aligned
-  auto n = (size_t)str;
-  n &= kAlignMask32;
-  n = std::min(n, length);
+template <bool kToLower>
+#if !FOLLY_AVX2
+FOLLY_NOINLINE FOLLY_TARGET_ATTRIBUTE("avx2")
+#endif
+    void toCaseAsciiAvx2(char* str, size_t length) {
+  constexpr int8_t kBiasVal = kToLower ? int8_t(63) : int8_t(31);
+  const __m256i kBias = _mm256_set1_epi8(kBiasVal);
+  const __m256i kLimit = _mm256_set1_epi8(-102);
+  const __m256i kCaseBit = _mm256_set1_epi8(0x20);
+
+  if (length <= 64) {
+    __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str));
+    __m256i v1 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + length - 32));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(str),
+        transformVec256(v0, kBias, kLimit, kCaseBit));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(str + length - 32),
+        transformVec256(v1, kBias, kLimit, kCaseBit));
+    return;
+  }
+
+  // Stop 32 bytes before the end so the tail vector is loaded before any store
+  // can touch its bytes.
+  const size_t bodyEnd = length - 32;
   size_t offset = 0;
-  if (n != 0) {
-    n = std::min(4 - n, length);
-    do {
-      toLowerAscii8(str[offset]);
-      offset++;
-    } while (offset < n);
+  while (offset + 64 <= bodyEnd) {
+    __m256i v0 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + offset));
+    __m256i v1 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + offset + 32));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(str + offset),
+        transformVec256(v0, kBias, kLimit, kCaseBit));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(str + offset + 32),
+        transformVec256(v1, kBias, kLimit, kCaseBit));
+    offset += 64;
+  }
+  __m256i vTail =
+      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + bodyEnd));
+  if (offset < bodyEnd) {
+    __m256i v0 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + offset));
+    _mm256_storeu_si256(
+        reinterpret_cast<__m256i*>(str + offset),
+        transformVec256(v0, kBias, kLimit, kCaseBit));
+    offset += 32;
+    if (offset < bodyEnd) {
+      __m256i v1 =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(str + offset));
+      _mm256_storeu_si256(
+          reinterpret_cast<__m256i*>(str + offset),
+          transformVec256(v1, kBias, kLimit, kCaseBit));
+    }
+  }
+  _mm256_storeu_si256(
+      reinterpret_cast<__m256i*>(str + bodyEnd),
+      transformVec256(vTail, kBias, kLimit, kCaseBit));
+}
+
+#endif
+
+#if FOLLY_SSE_PREREQ(2, 0) || defined(_M_X64)
+
+FOLLY_ALWAYS_INLINE __m128i
+transformVec128(__m128i v, __m128i kBias, __m128i kLimit, __m128i kCaseBit) {
+  __m128i shifted = _mm_add_epi8(v, kBias);
+  __m128i mask = _mm_cmpgt_epi8(kLimit, shifted);
+  return _mm_xor_si128(v, _mm_and_si128(mask, kCaseBit));
+}
+
+template <bool kToLower>
+void toCaseAsciiSse2(char* str, size_t length) {
+  constexpr int8_t kBiasVal = kToLower ? int8_t(63) : int8_t(31);
+  const __m128i kBias = _mm_set1_epi8(kBiasVal);
+  const __m128i kLimit = _mm_set1_epi8(-102);
+  const __m128i kCaseBit = _mm_set1_epi8(0x20);
+
+  if (length <= 32) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(str));
+    __m128i v1 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + length - 16));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(str),
+        transformVec128(v0, kBias, kLimit, kCaseBit));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(str + length - 16),
+        transformVec128(v1, kBias, kLimit, kCaseBit));
+    return;
   }
 
-  n = (size_t)(str + offset);
-  n &= kAlignMask64;
-  if ((n != 0) && (offset + 4 <= length)) {
-    // The next address is 32-bit aligned but not 64-bit aligned.
-    // Convert the next 4 bytes in order to get to the 64-bit aligned
-    // part of the input.
-    transformWord<uint32_t>(str + offset, toLowerAscii32);
-    offset += 4;
+  const size_t bodyEnd = length - 16;
+  size_t offset = 0;
+  while (offset + 32 <= bodyEnd) {
+    __m128i v0 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + offset));
+    __m128i v1 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + offset + 16));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(str + offset),
+        transformVec128(v0, kBias, kLimit, kCaseBit));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(str + offset + 16),
+        transformVec128(v1, kBias, kLimit, kCaseBit));
+    offset += 32;
+  }
+  __m128i vTail =
+      _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + bodyEnd));
+  if (offset < bodyEnd) {
+    __m128i v0 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + offset));
+    _mm_storeu_si128(
+        reinterpret_cast<__m128i*>(str + offset),
+        transformVec128(v0, kBias, kLimit, kCaseBit));
+    offset += 16;
+    if (offset < bodyEnd) {
+      __m128i v1 =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(str + offset));
+      _mm_storeu_si128(
+          reinterpret_cast<__m128i*>(str + offset),
+          transformVec128(v1, kBias, kLimit, kCaseBit));
+    }
+  }
+  _mm_storeu_si128(
+      reinterpret_cast<__m128i*>(str + bodyEnd),
+      transformVec128(vTail, kBias, kLimit, kCaseBit));
+}
+
+#elif FOLLY_NEON
+
+FOLLY_ALWAYS_INLINE uint8x16_t transformVecNeon(
+    uint8x16_t v, uint8x16_t kLo, uint8x16_t kSpan, uint8x16_t kCaseBit) {
+  uint8x16_t mask = vcleq_u8(vsubq_u8(v, kLo), kSpan);
+  return veorq_u8(v, vandq_u8(mask, kCaseBit));
+}
+
+template <bool kToLower>
+void toCaseAsciiNeon(char* str, size_t length) {
+  // Unsigned wrapping subtraction `(uint8_t)(c - kLo) <= 25` matches only
+  // 'A'..'Z' (lower) or 'a'..'z' (upper) over all 256 byte values.
+  constexpr uint8_t kLoVal = kToLower ? uint8_t('A') : uint8_t('a');
+  const uint8x16_t kLo = vdupq_n_u8(kLoVal);
+  const uint8x16_t kSpan = vdupq_n_u8(25);
+  const uint8x16_t kCaseBit = vdupq_n_u8(0x20);
+  auto* ustr = reinterpret_cast<uint8_t*>(str);
+
+  if (length <= 32) {
+    uint8x16_t v0 = vld1q_u8(ustr);
+    uint8x16_t v1 = vld1q_u8(ustr + length - 16);
+    vst1q_u8(ustr, transformVecNeon(v0, kLo, kSpan, kCaseBit));
+    vst1q_u8(ustr + length - 16, transformVecNeon(v1, kLo, kSpan, kCaseBit));
+    return;
   }
 
-  // Convert 8 characters at a time
-  while (offset + 8 <= length) {
-    transformWord<uint64_t>(str + offset, toLowerAscii64);
-    offset += 8;
+  const size_t bodyEnd = length - 16;
+  size_t offset = 0;
+  while (offset + 32 <= bodyEnd) {
+    uint8x16_t v0 = vld1q_u8(ustr + offset);
+    uint8x16_t v1 = vld1q_u8(ustr + offset + 16);
+    vst1q_u8(ustr + offset, transformVecNeon(v0, kLo, kSpan, kCaseBit));
+    vst1q_u8(ustr + offset + 16, transformVecNeon(v1, kLo, kSpan, kCaseBit));
+    offset += 32;
+  }
+  uint8x16_t vTail = vld1q_u8(ustr + bodyEnd);
+  if (offset < bodyEnd) {
+    uint8x16_t v0 = vld1q_u8(ustr + offset);
+    vst1q_u8(ustr + offset, transformVecNeon(v0, kLo, kSpan, kCaseBit));
+    offset += 16;
+    if (offset < bodyEnd) {
+      uint8x16_t v1 = vld1q_u8(ustr + offset);
+      vst1q_u8(ustr + offset, transformVecNeon(v1, kLo, kSpan, kCaseBit));
+    }
+  }
+  vst1q_u8(ustr + bodyEnd, transformVecNeon(vTail, kLo, kSpan, kCaseBit));
+}
+
+#endif
+
+#if FOLLY_X64 && FOLLY_SSE_PREREQ(2, 0) && !FOLLY_AVX2 && !defined(_MSC_VER)
+
+FOLLY_NOINLINE bool detectAvx2Slow() {
+  CpuId id;
+  return id.avx2() && id.avx() && id.osxsave();
+}
+
+FOLLY_ALWAYS_INLINE bool hasAvx2() {
+  static std::atomic<int8_t> cached{-1};
+  int8_t v = cached.load(std::memory_order_relaxed);
+  if (FOLLY_UNLIKELY(v < 0)) {
+    v = detectAvx2Slow() ? 1 : 0;
+    cached.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+#endif
+
+template <bool kToLower>
+void toCaseAsciiImpl(char* str, size_t length) {
+#if FOLLY_AVX2
+  if (length >= 32) {
+    toCaseAsciiAvx2<kToLower>(str, length);
+    return;
+  }
+#elif FOLLY_X64 && FOLLY_SSE_PREREQ(2, 0) && !defined(_MSC_VER)
+  if (length >= 32) {
+    if (hasAvx2()) {
+      toCaseAsciiAvx2<kToLower>(str, length);
+      return;
+    }
+    toCaseAsciiSse2<kToLower>(str, length);
+    return;
+  }
+#endif
+
+#if FOLLY_SSE_PREREQ(2, 0) || defined(_M_X64)
+  if (length >= 16) {
+    toCaseAsciiSse2<kToLower>(str, length);
+    return;
+  }
+#elif FOLLY_NEON
+  if (length >= 16) {
+    toCaseAsciiNeon<kToLower>(str, length);
+    return;
+  }
+#endif
+
+  if (length >= 8) {
+    const size_t bodyEnd = length - 8;
+    size_t offset = 0;
+    while (offset + 8 <= bodyEnd) {
+      transformWord<uint64_t>(str + offset, toCaseAscii64<kToLower>);
+      offset += 8;
+    }
+    uint64_t wTail;
+    memcpy(&wTail, str + bodyEnd, sizeof(wTail));
+    if (offset < bodyEnd) {
+      transformWord<uint64_t>(str + offset, toCaseAscii64<kToLower>);
+    }
+    toCaseAscii64<kToLower>(wTail);
+    memcpy(str + bodyEnd, &wTail, sizeof(wTail));
+    return;
   }
 
-  // Convert 4 characters at a time
-  while (offset + 4 <= length) {
-    transformWord<uint32_t>(str + offset, toLowerAscii32);
-    offset += 4;
+  if (length >= 4) {
+    uint32_t w0;
+    uint32_t w1;
+    memcpy(&w0, str, sizeof(w0));
+    memcpy(&w1, str + length - 4, sizeof(w1));
+    toCaseAscii32<kToLower>(w0);
+    toCaseAscii32<kToLower>(w1);
+    memcpy(str, &w0, sizeof(w0));
+    memcpy(str + length - 4, &w1, sizeof(w1));
+    return;
   }
 
-  // Convert any characters remaining after the last 4-byte aligned group
-  while (offset < length) {
-    toLowerAscii8(str[offset]);
-    offset++;
+  for (size_t i = 0; i < length; ++i) {
+    toCaseAscii8<kToLower>(str[i]);
   }
 }
 
+} // namespace
+
+void toLowerAscii(char* str, size_t length) {
+  toCaseAsciiImpl<true>(str, length);
+}
+
 void toUpperAscii(char* str, size_t length) {
-  static const size_t kAlignMask64 = 7;
-  static const size_t kAlignMask32 = 3;
-
-  // Convert a character at a time until we reach an address that
-  // is at least 32-bit aligned
-  auto n = (size_t)str;
-  n &= kAlignMask32;
-  n = std::min(n, length);
-  size_t offset = 0;
-  if (n != 0) {
-    n = std::min(4 - n, length);
-    do {
-      toUpperAscii8(str[offset]);
-      offset++;
-    } while (offset < n);
-  }
-
-  n = (size_t)(str + offset);
-  n &= kAlignMask64;
-  if ((n != 0) && (offset + 4 <= length)) {
-    // The next address is 32-bit aligned but not 64-bit aligned.
-    // Convert the next 4 bytes in order to get to the 64-bit aligned
-    // part of the input.
-    transformWord<uint32_t>(str + offset, toUpperAscii32);
-    offset += 4;
-  }
-
-  // Convert 8 characters at a time
-  while (offset + 8 <= length) {
-    transformWord<uint64_t>(str + offset, toUpperAscii64);
-    offset += 8;
-  }
-
-  // Convert 4 characters at a time
-  while (offset + 4 <= length) {
-    transformWord<uint32_t>(str + offset, toUpperAscii32);
-    offset += 4;
-  }
-
-  // Convert any characters remaining after the last 4-byte aligned group
-  while (offset < length) {
-    toUpperAscii8(str[offset]);
-    offset++;
-  }
+  toCaseAsciiImpl<false>(str, length);
 }
 
 namespace detail {

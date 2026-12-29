@@ -496,6 +496,7 @@ fb_dirsync_cpp_library(
     use_raw_headers = True,
     deps = [
         "fbsource//third-party/glog:glog",
+        ":cpu_id",
         "//folly/container:array",
     ],
     exported_deps = [
